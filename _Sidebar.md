@@ -1,4 +1,5 @@
 - [Introduction](Home)
+- [Glossary](Glossary)
 
 **Getting Started**
 
