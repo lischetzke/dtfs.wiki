@@ -1,0 +1,1 @@
+These pages are generated from [`docs/src`](https://github.com/lischetzke/dtfs/tree/master/docs/src) on `master`. Do not edit them here: changes are overwritten on the next sync. Edit the source in the [repository](https://github.com/lischetzke/dtfs) instead; the rendered book is on [GitHub Pages](https://lischetzke.github.io/dtfs/).
