@@ -119,7 +119,9 @@ Errors are JSON `{"error": "<message>"}`, sometimes with extra fields (`preserve
 }
 ```
 
-`status` is `degraded` when any file has lost all chunk bindings (`files_missing_chunks > 0`) or fewer data nodes are effectively healthy than registered, else `ok`. Health is liveness-projected from `raft.node_liveness_secs`. `anchor_pending` counts files whose anchor copy has not landed yet (asynchronous convergence, does not degrade `status`).
+`status` is `degraded` when any file has lost its committed data (`files_missing_chunks > 0`; empty and never-written sparse files do not count, see [Glossary](Glossary)) or fewer data nodes are effectively healthy than registered, else `ok`. Health is liveness-projected from `raft.node_liveness_secs`. `anchor_pending` counts files whose anchor copy has not landed yet (asynchronous convergence, does not degrade `status`).
+
+Upgrade note (v0.1.8): an empty file created before v0.1.8 whose size was never set still counts in `files_missing_chunks` (its history is unknown, so it is treated like lost data) until it is rewritten, truncated to 0 or deleted. To find such files, list files with no chunks and check `total_size`: `dtfs-cli --format json files list --limit 100000 | jq '.files[] | select(.chunk_count == 0)'`, or the same filter over `GET /api/v1/files`. A file you expect to be empty can be fixed with `truncate -s 0 <path>` on the mount. A file you expect to hold data is real loss.
 
 ### GET /api/v1/stats
 
