@@ -11,7 +11,6 @@ Base URL: `http://<manager-host>:9402`. All versioned routes are under `/api/v1`
 | Request | Requirement |
 |---|---|
 | `GET`, `HEAD`, `OPTIONS`, `/healthz`, `/readyz`, `/metrics` | None. Do not expose the API port to untrusted networks. |
-| `POST /api/v1/join/request`, `POST /api/v1/join/complete` | None at the HTTP layer; protected by the HMAC join handshake ([Cluster Join](Cluster-Join-Protocol)). |
 | Every other `POST` (all mutations) | When `[cluster].shared_secret` is non-empty: header `X-Dtfs-Shared-Secret: <secret>` or `Authorization: Bearer <secret>`. With an empty secret (lab only) no header is needed. |
 
 Failures: `401` `{"error": "shared_secret required (X-Dtfs-Shared-Secret or Authorization: Bearer)"}` when missing, `403` `{"error": "shared_secret mismatch"}` when wrong. Denials are audited as `auth.denied`.
@@ -35,7 +34,7 @@ Errors are JSON `{"error": "<message>"}`, sometimes with extra fields (`preserve
 - Volume create when the id already exists.
 - Volume update (`set-*`) racing a concurrent update of the same volume: re-read the volume and retry the change.
 - `POST /config` version conflict: re-read and retry.
-- Node decommission while the node still holds replicas; unquarantine of a node that is not quarantined; promote of a node that is already a voter; maintenance toggle refused by the state machine.
+- Node decommission while the node still holds replicas; unquarantine of a node that is not quarantined; promote of a node that is already a voter; maintenance toggle on a quarantined node, disable on a node not in Maintenance, or refused by the state machine.
 - Any leader-only call sent to a non-leader.
 
 ### Common parameters
@@ -89,8 +88,6 @@ Errors are JSON `{"error": "<message>"}`, sometimes with extra fields (`preserve
 | GET | `/api/v1/config` | no | any | Stored override |
 | POST | `/api/v1/config` | yes | leader (503) | Store override |
 | GET | `/api/v1/config/effective` | no | any | Flattened effective config |
-| POST | `/api/v1/join/request` | HMAC | any | Join step 1 |
-| POST | `/api/v1/join/complete` | HMAC | any | Join step 2 |
 
 `GET /api/v1/migrations` reads the scheduler's in-memory task table, which only the leader populates. Each task's `source_node` and `target_node` are decimal strings (u64 ids exceed JS's safe integer range).
 
@@ -159,7 +156,7 @@ Array. Entry: `node_id`, `hostname`, `grpc_addr`, `location` (`region/datacenter
 
 ### POST /api/v1/nodes/{node_id}/maintenance
 
-Body `{"enable": true}`. Response `{"node_id", "maintenance": <bool>}`. `404` unknown node; `409` refused by the state machine. See [Maintenance Mode](Maintenance-Mode).
+Body `{"enable": true}`. Response `{"node_id", "maintenance": <bool>}`. `404` unknown node; `409` when the node is quarantined (unquarantine first), on `{"enable": false}` for a node not in Maintenance, or when the state machine refuses. See [Maintenance Mode](Maintenance-Mode).
 
 ### POST /api/v1/nodes/{node_id}/unquarantine
 
@@ -357,7 +354,7 @@ Body `{"config_json": "<JSON string>", "write_to_disk": false, "acknowledge_clus
 
 - `400`: invalid JSON, node-scoped key in the override, merged config does not type-check, or `write_to_disk` without `acknowledge_cluster_wide`. Body carries `"preserved_current": true`.
 - `409`: another update advanced the version first (re-read, retry).
-- `write_to_disk` rewrites `/etc/dtfs/manager.toml` on this manager only (atomic, mode 0600). A failed disk write is logged and reported as `"write_to_disk": false`; the Raft write has already happened.
+- `write_to_disk` rewrites `/etc/dtfs/manager.toml` on this manager only (atomic, mode 0600). A failed disk write returns `500` with `{"error", "version", "raft_stored": true, "write_to_disk": false}` and audits result `partial`: the Raft write has already happened, the file was not changed.
 
 ### GET /api/v1/config/effective
 
@@ -365,7 +362,4 @@ Body `{"config_json": "<JSON string>", "write_to_disk": false, "acknowledge_clus
 
 ## Join
 
-Used by `dtfs-data` during the HMAC handshake; see [Cluster Join](Cluster-Join-Protocol).
-
-- `POST /api/v1/join/request` body `{"nonce", "hmac_hex", "hostname"}`, response `{"accepted", "challenge", "ca_cert_pem", "rejection_reason"}`. `400` on malformed hex. Rejected (bad HMAC) requests are audited at most once per hostname per 60 s.
-- `POST /api/v1/join/complete` body `{"challenge", "completion_hmac_hex", "hostname", "grpc_addr", "region", "datacenter", "rack", "host", "disks": [{"disk_id", "uuid", "mount_path", "tier", "total_bytes", "used_bytes", "status"}]}`, response `{"success", "config_version", "config_json"}`. `400` on malformed hex, `500` on handshake failure.
+There is no REST join. Data nodes and clients register over gRPC `RegisterNode`; see [Cluster Join](Cluster-Join-Protocol).
