@@ -54,7 +54,7 @@ Other write-side operations:
 1. **Metadata.** Locations are cached per path for 5 s (bounded to 4096 entries). The response lists only live replicas unless none are live. It carries each replica's tier and location so the client can rank them.
 2. **Replica order.** `select_read_replica` ranks candidates: configured `read_location_priority` first, then physical distance (same host, rack, datacenter, region), then tier only on equal distance (prefer warm over the cold anchor HDD). A strictly nearer replica always wins.
 3. **Caches.** The read-ahead memory cache is checked first, then the optional local disk cache. A disk cache hit is also inserted into the memory cache. Concurrent misses for the same chunk are single-flighted: one fetch, the others wait. A fetched chunk is written to the disk cache in the background (at most 2 such writes in flight; beyond that the write is skipped), so the reader does not wait for the disk.
-4. **Fetch and fail over.** The client tries candidates in order, each bounded by `client.chunk_read_timeout_secs` (default 60 s). The data node streams the file in pieces. With `verify_on_read` (default on) it hashes the file first and answers `data_loss` on a mismatch, so the client moves to the next replica. The read fails only after every candidate failed.
+4. **Fetch and fail over.** The client tries candidates in order, each bounded by `client.chunk_read_timeout_secs` (default 60 s). The data node streams the file in pieces. With `verify_on_read` (default on) it hashes the file first and answers `data_loss` on a mismatch, so the client moves to the next replica. A missing or unreadable `.meta` next to a `.dat` that hashes to its chunk id is rebuilt and the read is served; only a mismatch or an unreadable `.dat` is an integrity fault. The read fails only after every candidate failed.
 5. **Client verify.** The client hashes the streamed bytes and compares them with the chunk id. A mismatch is an integrity fault and also fails over.
 6. **After the read.** The client stores the chunk in its caches, prefetches the following chunks, and tells a data node about the read (`RecordCacheHit`, at most once per file handle and chunk transition). Those read counts feed tiering.
 
@@ -80,8 +80,8 @@ Other write-side operations:
 
 ## A disk fails
 
-1. The disk is marked `failed` (reported status or operator action, see [Disk Management](Disk-Management)). Reads that hit the bad disk meanwhile fail over on the client.
-2. Replicas on that disk stop counting as live. The repair path is the same as for a down node, but only for that disk's chunks.
+1. A chunk write that hits EIO/EROFS marks the disk `failed` on the data node, which then places new chunks on its other disks (until restart). The manager is not told; scrub's corruption reports drive repair (see [Disk Management](Disk-Management)). Reads that hit the bad disk meanwhile fail over on the client.
+2. If the manager records a disk as `failed` (only at registration today), replicas on that disk stop counting as live. The repair path is the same as for a down node, but only for that disk's chunks.
 3. When the repair copy is verified, the old row is removed through the one de-location path: Raft `RemoveChunkLocation` first, byte delete after. If Raft refuses (for example it would remove the last live replica), no byte is deleted.
 4. Disk ids persist in `.dtfs-disk-id`, so a restarted node does not look like a new disk, and a replaced disk gets a new id.
 
