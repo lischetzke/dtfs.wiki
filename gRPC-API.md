@@ -9,8 +9,6 @@ All inter-component traffic uses gRPC with Protocol Buffers. Definitions: `proto
 | `dtfs.manager.ManagerService` | `manager.proto` | manager | `[grpc].listen_addr` (9401) | in use |
 | `dtfs.manager.RaftTransport` | not a proto service | manager | same port as ManagerService | in use, see [Raft transport](#raft-transport) |
 | `dtfs.data.DataService` | `data.proto` | data node | `[grpc].listen_addr` (9500) | in use |
-| `dtfs.cluster.ClusterJoin` | `cluster.proto` | none | n/a | defined and compiled, **no server implements it**. Nodes join via `ManagerService.RegisterNode` ([Cluster Join](Cluster-Join-Protocol)). |
-| `dtfs.admin.AdminService` | `admin.proto` | none | n/a | defined and compiled, **no server implements it**. Admin operations use the [REST API](REST-API). |
 
 `common.proto` holds shared messages (`Location`, `DiskInfo`, `NodeInfo`). With `[tls]` enabled all connections use mutual TLS ([TLS](TLS)). Message size caps come from `[grpc].max_message_size_mb` (servers) and `[client].max_message_size_mb` (FUSE).
 
@@ -37,14 +35,14 @@ There are two planes so a stamp for one cannot be replayed on the other: `dtfs-d
 | DataService | `GetChunk`, `VerifyChunk`, `RecordCacheHit` | `chunk_id` |
 | DataService | `DeleteChunk` | `chunk_id\|disk_id\|if_mtime_le_ms` (unset = empty); legacy `chunk_id` accepted while `require_delete_binding = false` |
 | DataService | `ReplicateChunk` | `chunk_id`, a literal `\|`, then `target_address` |
-| ManagerService | `CreateFile`, `DeleteFile`, `AllocateChunks`, `CommitChunkLocations`, `SetFileSize`, `CreateSymlink`, `AcquireLock`, `ReleaseLock`, `AcquireWriteLease`, `RenewWriteLease`, `ReleaseWriteLease` | `path` |
+| ManagerService | `CreateFile`, `DeleteFile`, `AllocateChunks`, `CommitChunkLocations`, `SetFileSize`, `CreateSymlink`, `AcquireWriteLease`, `RenewWriteLease`, `ReleaseWriteLease` | `path` |
 | ManagerService | `RenameFile` | `from\nto` |
 | ManagerService | `CreateLink` | `source\ndest` |
 | ManagerService | `Heartbeat`, `ReportChunkStatus` | `node_id` |
 | ManagerService | `ReleaseLeasesByHost` | `hostname` |
 | ManagerService | `ForwardClientWrite` | hex `blake3(client_request_json)`; while `cluster.accept_legacy_forward_secret = true` (default) the follower also fills the legacy raw `shared_secret` field (for pre-HMAC leaders) and the leader accepts an unstamped forward on it; with `false` the field is sent empty and an unstamped forward is refused |
 | ManagerService | `RegisterNode` | no stamp; the request carries `shared_secret` instead |
-| ManagerService | `GetFileLocations`, `ListDirectory`, `ReadSymlink`, `ClusterCapacity`, `ProbeLock` | not authenticated (read-only) |
+| ManagerService | `GetFileLocations`, `ListDirectory`, `ReadSymlink`, `ClusterCapacity` | not authenticated (read-only) |
 
 ### Raft transport
 
@@ -99,9 +97,6 @@ Order used by the FUSE client: `AcquireWriteLease`, `AllocateChunks`, stream `Pu
 | `RenewWriteLease` | `path`, `lease_id`, `extension_ms` | `granted`, `new_expires_at_ms` |
 | `ReleaseWriteLease` | `path`, `lease_id` | `ok` |
 | `ReleaseLeasesByHost` | `hostname`, `except_pid` | `released_count` (drops the host's already-expired leases; never one of `except_pid`, never a live one) |
-| `AcquireLock` | `path`, `owner_id`, `start`, `end`, `write`, `blocking`, `lease_ms` | `granted`, `conflict_owner`, `conflict_start`, `conflict_end`, `conflict_write` |
-| `ReleaseLock` | `path`, `owner_id`, `start`, `end` | `ok` |
-| `ProbeLock` | `path`, `owner_id`, `start`, `end`, `write` | `would_grant`, conflict fields as above |
 
 ### Node lifecycle
 
@@ -141,13 +136,7 @@ Notes:
 - A checksum mismatch on read returns `DATA_LOSS`; the FUSE client fails over to another replica.
 - `ReplicateChunk` pushes the chunk to `target_address`, which receives it as a `PutChunk`; the call timeout scales with the chunk size.
 
-## ClusterJoin (`cluster.proto`)
-
-Defined, not served. `JoinRequest` (`secret_hmac`, `nonce`, `node_info`), `JoinResponse` (`accepted`, `challenge`, `cluster_ca_cert`, `managers`, `rejection_reason`), `JoinCompletionRequest` (`node_id`, `challenge_response`), `JoinCompletionResponse` (`success`, `config_version`, `config_json`). Nodes join via `ManagerService.RegisterNode` ([Cluster Join](Cluster-Join-Protocol)).
-
-## AdminService (`admin.proto`)
-
-Defined, not served: `TriggerScrub`, `GetScrubResults`, `SetMaintenanceMode`, `GetAuditLog`. Use [`POST /api/v1/scrub`](./rest-api.md#scrub), the maintenance endpoint and `GET /api/v1/audit`.
+Nodes join via `ManagerService.RegisterNode` ([Cluster Join](Cluster-Join-Protocol)). Admin operations (scrub, maintenance, audit log) use the [REST API](REST-API); there is no admin gRPC service.
 
 ## Common types (`common.proto`)
 
