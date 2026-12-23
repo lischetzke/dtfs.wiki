@@ -137,7 +137,50 @@ Choose by what is retained:
 | Case | Procedure |
 |---|---|
 | Same hostname, disks kept (OS reinstall, new motherboard) | Stop the unit, move or reuse the disks with their original mount paths, run the role with the **same** `node.hostname`, secret, and `[[disks]]` order, start. The node id derives from the hostname and the disk identities travel with the disks, so nothing is re-replicated. |
-| New hostname, empty disks (new hardware) | Install the new node as in [Fresh Install, Step 3](Fresh-Install-Order#step-3-data-nodes) and wait until it is `Healthy`. Add capacity before removing: let writes and repair fill it, or add replicas with `dtfs-cli migrations create <prefix> --target-tier T --target-dc DC`. Then follow "Remove a data node". |
+| New hostname, empty disks (new hardware) | Install the new node as in [Fresh Install, Step 3](Fresh-Install-Order#step-3-data-nodes) and wait until it is `Healthy`. Add capacity before removing: let writes and repair fill it, or add replicas with `dtfs-cli migrations create <prefix> --target-tier T --target-dc DC`. Then follow "Remove a data node". Give it its own IP address; do not reuse the old node's address before the old entry is removed (see below). |
+| New hostname, disks kept | Not supported. Keep the old `node.hostname` (first row). See below for a node that already started under a new name. |
+
+### A data node under a new hostname
+
+The node id is a hash of `node.hostname`. A data node that starts under a new
+hostname with its old disks registers as a new, empty node: every metadata row
+still names the old id. `dtfs-install.sh --reconfigure` without `--hostname`
+takes `hostname -f` and can cause this by accident.
+
+- The bytes stay. The orphan reaper keeps a chunk that files use and that has
+  no other verified copy, and it does not sweep two entries that share a disk
+  uuid (warn line `two data node entries look like one machine`).
+- The files recorded on the old id are unavailable (`Input/output error`) as
+  soon as the old address does not answer any more. If the node kept its
+  address they stay readable, but the old entry turns `Down`: its copies no
+  longer count, and repair cannot use them.
+- Do not run `remove-dead` for the old entry. Its rows are the only link between
+  the files and those chunks; with `--accept-data-loss` the files move to
+  `/.dtfs-lost/` and the reaper then deletes the chunks as unreferenced.
+
+Fix:
+
+1. Files written while the new name is in use are recorded on the new id. Copy
+   them to a place outside DTFS first; after step 2 they may be unreadable.
+2. Stop `dtfs-data`, set `node.hostname` (and the address, if it changed) back,
+   start it. The old entry turns `Healthy` and the old files are back.
+3. Delete the files from step 1 in DTFS and copy them back in.
+4. Remove the entry of the new name; until then the reaper sweeps neither entry.
+   `decommission` can answer `409` although every file from step 1 is gone: while
+   the old entry was `Down`, repair may have recorded copies of old files on the
+   new id too. Wait until the new name is `Down` and run
+   `dtfs-cli nodes remove-dead <new-id> --dry-run`. `data_loss_candidates` must
+   be 0; if not, a file from step 1 is left (the output names some). Then run it
+   with `--operator-id <who>` and **without** `--accept-data-loss`.
+
+### An address that is used again
+
+As long as a dead node is registered, a replacement with a new hostname on the
+same IP and port shares its address. New commits are recorded on the entry
+that is alive. The orphan reaper asks the machine for its hostname: it sweeps
+the replacement under its own name and leaves the dead entry out, so deleted
+files free space on the replacement as usual. Remove the dead entry
+(`remove-dead`, below) as soon as its rows are no longer needed.
 
 ## Remove a data node
 

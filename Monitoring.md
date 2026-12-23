@@ -9,7 +9,7 @@ All on the manager REST port (default 9402), no authentication for reads.
 | Endpoint | Meaning |
 |----------|---------|
 | `GET /healthz` | Liveness: `200 ok` whenever the process answers. |
-| `GET /readyz` | Readiness: `200` only when the state machine has applied at least one log entry **and** at least one node is healthy; otherwise `503` with the reason. A fresh cluster with no data node yet is not ready. |
+| `GET /readyz` | Readiness: `200` only when the state machine has applied at least one log entry **and** at least one node is healthy, and the Raft core runs; otherwise `503` with the reason. A fresh cluster with no data node yet is not ready. |
 | `GET /api/v1/health` | `{"status":"healthy"}`, same liveness meaning. `dtfs-cli health` wraps it. |
 | `GET /api/v1/raft/state` | Raft view of this manager: `running_state` (`ok` or `fatal: ...`), `state`, `is_leader`, `current_leader` (null = no quorum), `voters`, `learners`, `membership`, `applied_log_lag`, `millis_since_quorum_ack`, and on the leader per-peer `replication` lag. |
 | `GET /api/v1/cluster/status` | Cluster summary, see below. |
@@ -263,7 +263,8 @@ sampled every 5 s.
 | `orphan_reap_runs` | C | `result` | Orphan reap runs |
 | `orphan_reap_candidates`, `orphan_reap_chunks`, `orphan_reap_freed_bytes` | C | | Reaper totals |
 | `orphan_reap_us` | H | | Reap run duration |
-| `orphan_reap_waiting_chunks`, `orphan_reap_waiting_bytes`, `orphan_reap_candidate_bytes` | G | | Last finished run (also a dry run): unreferenced chunks still inside the grace, their bytes, bytes of the reap candidates; unknown byte totals read 0. Leader only, 0 on a follower |
+| `orphan_reap_waiting_chunks`, `orphan_reap_waiting_bytes`, `orphan_reap_candidate_bytes` | G | | Last finished run (also a dry run): reapable chunks still inside the grace, their bytes, bytes of the reap candidates; unknown byte totals read 0, so also while a registered data node is not swept. Chunks kept because files use them are in none of these (`kept_referenced` in `GET /api/v1/scrub/orphans`). Leader only, 0 on a follower |
+| `orphan_reap_nodes_not_swept` | G | | Last finished run: data nodes that were not swept or whose listing failed (`error` per node in `GET /api/v1/scrub/orphans`). While it stays above 0, deleted files free no space there. Leader only, 0 on a follower |
 | `monitor_node_transitions` | C | `to` | Node health transitions |
 | `sm_files`, `sm_nodes` | G | | State-machine sizes |
 | `sm_nodes_by_health` | G | `health` | Nodes per health state |

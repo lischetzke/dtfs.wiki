@@ -30,7 +30,7 @@ One line each; the narrative is in the A.8 subsection named in brackets.
 - **Snapshots** (raft): a persist failure in build or install is returned as an error and nothing is published or purged; a stale or blank state machine next to a purged log refuses to start as a voter; `truncate_after` is a synced batch and purge writes `last_purged` in the same batch.
 - **One Raft-response checker** (scheduler): `raft_write_checked` / `client_response_ok` treat a state-machine refusal as failure; a refused or failed Raft removal means no byte delete.
 - **Repair registration** (scheduler): a finished copy registers only its new row, on the disk id the data node reported (`ReplicateChunkResponse.disk_id`); data disk ids persist in `.dtfs-disk-id`.
-- **Orphan reaper** (scheduler): disk-keyed, re-reads the node view after `ListChunks`, never reaps a chunk recorded under another disk of the same node, grace measured on `.dat` mtime; unlink no longer fans out byte deletes.
+- **Orphan reaper** (scheduler): disk-keyed, re-reads the node view after `ListChunks`, never reaps a chunk recorded under another disk of the same node or the last verified copy of a chunk files use, grace measured on `.dat` mtime; unlink no longer fans out byte deletes.
 - **Tiering** (scheduler/tiering): promotions are batched and capped at `[tiering] max_promotions_per_tick` new tasks per tick (default 50); every cross-DC copy task into a `[[tiering.links]]` DC is debited from that DC's leader-local token bucket when created (`schedule_replications`, repair, anchor-lag); repair and anchor-lag are never refused and borrow (balance may go negative, floored at minus one bucket depth), any other copy over budget records nothing and is re-planned; the excess-replica pass allows one cache allowance per datacenter (`cache_allowance`); demotion needs a LIVE surviving anchor replica; the anchor datacenter compares case-insensitively everywhere.
 - **Monitor**: never overwrites `Maintenance`, `Draining` or `Quarantined` with `Down`.
 - **Scrub** (data): tri-state meta repair (`Repaired` / `HashOkWriteFailed` / `NotRepairable`), quarantined ids are re-queued for reporting at startup, scrub I/O is throttled per chunk, `quarantine_on_fault` is honoured.
@@ -412,6 +412,56 @@ REV-1-2: the orphan reaper additionally requires a caught-up state
 machine (`orphan_sweep_allowed`) — reaping against a still-replaying view
 classifies every file created during the outage as an orphan.
 
+**A dead Raft core is not a leader (2026-12, v0.1.6 to v0.1.20
+affected).** When openraft cannot write its log or snapshot (disk full,
+read-only) it stops the core with a fatal error and never updates the
+metrics again: `current_leader == self` and `applied == last_log` stay true
+in a process that keeps running. The leader gate and the REV-1-2 gate both
+stayed open, `/readyz` said ready, clients attached to that manager got EIO,
+and its next orphan sweep deleted the chunks of every file the new leader
+had committed longer than the grace ago. Three layers now:
+`leader_gate_open` takes the whole `RaftMetrics` and is closed when
+`running_state` is an error (scheduler, lease GC, tiering, monitor, REST,
+metrics); the orphan reaper, the only loop with no Raft write in front of
+its deletes, also needs `last_quorum_acked` within `MAX_QUORUM_ACK_AGE`
+(60 s), which additionally stops a live leader that is cut off from its
+peers (openraft keeps the leader role there); and `main` exits 1 when
+`shutdown::raft_core_stopped` resolves, so systemd restarts the manager and
+its clients move on. A panicked core never sets `running_state`; only the
+closed metrics channel shows it. The bound works because chunks a newer
+leader committed inside it are minutes old, while the smallest grace is 1 h
+(`MANUAL_ORPHAN_GRACE_FLOOR_SECS`). openraft refreshes the acknowledgement on
+every heartbeat, so idle and single-voter clusters keep reaping. Tests:
+`scheduler/dead_core_tests.rs`.
+
+**"No row names this node" is not "unreferenced" (2026-12, v0.1.6 to v0.1.20
+affected).** The reaper deleted every chunk past the grace that no row
+recorded on the swept node id; that a file still used the hash only changed the
+audit label (`cause=delocated`). The node id is a hash of the hostname, so a
+data node restarted under a new hostname with its old disks had no rows at
+all, and the next sweep emptied it, only copies included. A replacement that
+answered on the address of a dead, still registered node lost its chunks the
+same way, and the dead entry turned from Down into Quarantined because its
+own chunks were missing from the listing. Now a referenced chunk goes only
+after another survivor copy answered `VerifyChunk`, with the state re-read
+after the hash run and right before the delete (`other_copy_verified`);
+`sweep_address` leaves out Down/Failed nodes and entries that share a disk
+uuid. Before a node is swept (and again after its listing), and before a node
+verifies another copy, `answering_address` asks the machine for its hostname
+(`GetDiskStatus`), which must be the entry's. Nothing in the state replaces
+that: a stale entry whose old address (LAN) leads to a renamed or replaced
+machine registered under another one (VPN) shares nothing visible with it, is
+Healthy until the monitor has judged it (the first sweep runs 30 s after
+process start) or never turns Down (Maintenance, Draining, Quarantined), and
+that machine's bytes would vouch for deleting themselves.
+`VERIFY_BYTES_PER_NODE` (64 GiB) bounds what one sweep has read from the other
+copies' disks. `node_id_from_grpc_addr` took the
+lowest id with the address, so commits to a replacement were recorded on the
+dead id; it now ranks not Down/Failed, then the newest heartbeat. Not covered:
+metadata older than the chunks (restored backup), where the hash is really
+unreferenced. Tests: `scheduler/reaper_reference_tests.rs`, with a property
+test over random registries, rows and disks.
+
 REV-3-4: task creation is bounded (`MAX_NEW_TASKS_PER_TICK`,
 `MAX_LIVE_TASKS`) with an O(1) per-tick dedup index; the scan is
 idempotent so the remainder resumes next tick, and the cap is logged,
@@ -561,8 +611,10 @@ demote/unlink de-located between the pre-listing expected set and the
 ListChunks reply — so a healthy node is never quarantined for a demote
 race. Memory (audit finding 6): the sweep holds no namespace-wide hash
 set; per node it builds the pre-listing expected set, keeps only the
-absent hashes, then the post-listing node view; the
-`cause=orphan|delocated` label is looked up for the due candidates only.
+absent hashes, then the post-listing node view; whether files use an
+unrecorded chunk and which other copies exist (`other_copies`, also the
+`cause=orphan|delocated` label) is looked up for the unrecorded chunks only,
+200 000 per pass over the file table.
 
 **CO-5-7:** `FlushSnapshot`/`FlushAction` carry the file's OWN volume
 anchor (not the default volume's) so a non-default-volume flush enforces
@@ -1006,6 +1058,27 @@ inodes for one path; it mints under the DashMap entry lock.
 - `release` logs at error the chunk indices and bytes dropped after a refused commit.
 - `O_APPEND` tail seed only on writable opens; `readdirplus` add_ref restores a forgotten mapping; `setattr` truncate errors use `open_err_to_errno`.
 - Dead code: `prefetch_next_files` is parsed but ignored (`folder-sequential` == file-sequential); `InodeLocks.flock_owners` removed.
+
+**`ls -l` during an append overwrote acknowledged bytes (2026-12-23, since
+v0.1.6):** `readdirplus` reported the size of the opendir listing, i.e. the
+manager's, 0 for a new file whose bytes were still in the write buffer. The
+kernel took it as i_size and sent the next append or SEEK_END write at that
+offset. `write()` moves an append to the real EOF, but it asked the handle,
+and `create()` stored `append: false` (13 of 300 records survived on a real
+mount beside a tight `ls -l` loop). Remembering the flag from CREATE would
+have been wrong too: `fcntl(F_SETFL)` changes it, and mmap write-back comes
+through any writable fd with explicit offsets. The WRITE's own flags are
+used now, except with `O_DIRECT`: 4 MiB direct appends reach the daemon as
+four concurrent WRITEs, and moving each to the end of file in arrival order
+permuted 27 of 40 files on a loaded host. Reporting the open writer's EOF in `readdirplus` was not enough
+for a large directory: a writer that committed and closed between opendir
+and its page left neither handle nor buffer, and 187 of 600
+open/SEEK_END/write/close records were lost beside a listing of 1500 files.
+Hence `recent_writes` and the nodeid-0 entries. It also needs every name
+that got another file (mknod, link) and the new names below a renamed
+directory: an old listing gave those the size of the deleted file, or of
+the file before its last append. `lookup` had the same window when a
+commit retired during its fetch.
 
 ## Archive
 

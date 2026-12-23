@@ -13,8 +13,10 @@ show them as "waiting" (count and bytes) next to the past-grace candidates.
 This is not the placement bucket "Dangling replica" (location rows of existing
 files whose node or disk is gone).
 
-`orphan_scrub` (Bug BC-7) reaps chunks present on disk but not in
-`state_machine.chunk_locations`. Default cadence is conservative
+`orphan_scrub` (Bug BC-7) reaps chunks that are on a data node's disk but
+that no metadata row records on that node: chunks no file references, and
+leftover copies of chunks that have another verified copy (see
+[What the reaper keeps](#what-the-reaper-keeps)). Default cadence is conservative
 (`orphan_interval_secs = 86400` = 1 d, `orphan_grace_secs = 86400` =
 1 d more before reap). On a freshly-upgraded cluster you may have
 weeks of accumulated orphans (in the lab: 24+ GB of 128 MB chunks
@@ -25,9 +27,51 @@ Every sweep (timer or manual) first waits up to 30 s for the leader to
 apply everything that was in its Raft log when the sweep started; under
 steady writes that is reached even though `last_applied` trails the
 moving log tail. If it is not reached, or this manager is not the leader,
-or its file view is empty, the sweep is skipped with a warn log
+or no quorum acknowledged it as leader within the last 60 s, or its file
+view is empty, the sweep is skipped with a warn log
 (`orphan reap did not complete`) and the reason in
-`GET /api/v1/scrub/orphans` `last_run.error`.
+`GET /api/v1/scrub/orphans` `last_run.error`. All but the first condition
+are checked again before every delete; a sweep stopped there reports
+`aborted: <reason> after reaping N`.
+
+## What the reaper keeps
+
+**A chunk that files still use** but that no row records on this node is
+deleted only when another node has a recorded copy that is live (node not
+Down, Failed, Maintenance or Quarantined, disk not failed), that node answers
+under its own hostname, and the copy just passed `VerifyChunk`. Otherwise it
+stays, whatever its age, and is counted as `kept_referenced` (column KEPT in
+`dtfs-cli scrub orphans-status`, "Kept" on the dashboard), with one warn line
+and one `orphan.kept_referenced` audit entry per node and sweep. It is neither
+a candidate nor waiting. A dry run judges by the rows alone and does not verify
+copies. Usual causes:
+
+- The node with the other copy is down, in maintenance or does not answer. The
+  count falls again once it is back.
+- Nearly all listed chunks are kept: the data node runs under a new hostname,
+  see
+  [A data node under a new hostname](Decommission-and-Replace#a-data-node-under-a-new-hostname).
+
+A sweep has at most 64 GiB of other copies verified per swept node, since each
+one is read in full from the other node's disk. Leftovers beyond that stay
+candidates (`candidates` is then larger than `reaped`) and go in the next
+sweeps. To go on sooner, start a manual run (Option C) again.
+
+**A whole node** is not swept, and its `error` in the run record says why:
+
+| `error` | Meaning |
+|---|---|
+| `not swept: node is Down` / `Failed` | It is swept again once it sends heartbeats. |
+| `not swept: <address> leads to data node "X"` | The machine on the entry's address runs under another hostname: the entry's own node is gone or was renamed. X is swept under its own entry. If the old machine is gone, remove its entry. |
+| `not swept: GetDiskStatus from <address>: ...` | The node did not say who it is: unreachable, or a TLS or shared secret mismatch. |
+| `not swept: shares disk uuid ... with data node X` | Two registry entries for the same disks. Neither is swept until one of them is gone; one warn line per pair and sweep names both. If the disks moved to a new hostname, give the node its old hostname back. If two real machines have a cloned disk, delete `<mount>/.dtfs-disk-uuid` on one of them and restart its `dtfs-data`; it writes a new one. |
+
+The gauge `orphan_reap_nodes_not_swept` counts these nodes and failed listings.
+
+**Not protected:** the reaper trusts the metadata. If the managers run on
+metadata restored from an older backup, chunks written after that backup are
+referenced by no file it knows and are deleted once they are past the grace.
+See [Restoring an older backup](Backup-Recovery#restoring-an-older-backup).
 
 ## Option C: reap now (manual, one-time grace)
 
@@ -128,14 +172,15 @@ audit lines, then restore defaults.
 
 ## Safety notes
 
-- `orphan_scrub` respects `enforce_anchor`: a chunk that LOOKS
-  orphan but matches a mandatory-anchor policy is never reaped
-  (`state_machine.rs` apply path).
+- The reaper does not look at the volume's anchor policy. What protects a
+  copy in the anchor datacenter is its metadata row: a chunk recorded on a
+  node is never reaped there. An unrecorded one follows the rules in
+  [What the reaper keeps](#what-the-reaper-keeps), in every datacenter.
 - Bug CB — the reap grace is measured against each chunk's durable
   on-disk `.dat` mtime (`scheduler.rs::orphan_reap_due`), reported by
   `ListChunks`, NOT a manager-local "first observed orphan" clock.
-  A chunk is reaped only when it is unreferenced AND its mtime is at
-  least `orphan_grace_secs` old. This survives manager restarts and
+  A chunk is reaped only when it is unreferenced (or a verified copy
+  replaces it) AND its mtime is at least `orphan_grace_secs` old. This survives manager restarts and
   leadership changes, so an accelerated drain still completes even if a
   manager bounces mid-drain. A chunk re-attached (re-referenced by a
   file) before the reap is preserved by the orphan check.
